@@ -23,6 +23,9 @@ enum FiniteStateMachine {
 FiniteStateMachine currentState = Off;
 unsigned int sensorValue = 0;
 const unsigned int threshold = 300;
+FiniteStateMachine prevState = Off;
+volatile unsigned long timer5Ms = 0;
+unsigned long lastLogTime = 0;
 
 const unsigned int onButtonPin = 10; // Pin for the on button
 const unsigned int offButtonPin = 9; // Pin for the off button
@@ -39,25 +42,26 @@ const int RS = 12, EN = 11, D4 = 16, D5 = 17, D6 = 18, D7 = 19; // Define the pi
 LiquidCrystal lcd(RS, EN, D4, D5, D6, D7);
 
 void setup() {
-  Serial.begin(9600);
   lcd.begin(16, 2); // set up number of columns and rows
   lcd.clear();
-  Serial.println("Commands: active, idle, off, error, clear");
-  pinMode(onButtonPin, INPUT);
-  pinMode(offButtonPin, INPUT);
-  pinMode(resetButtonPin, INPUT);
-  pinMode(offLEDPin, OUTPUT);
-  pinMode(idleLEDPin, OUTPUT);
-  pinMode(activeLEDPin, OUTPUT);
-  pinMode(errorLEDPin, OUTPUT);
-  pinMode(buzzerPin, OUTPUT);
-  pinMode(christmasPin, OUTPUT);
+  myPinMode(onButtonPin, INPUT);
+  myPinMode(offButtonPin, INPUT);
+  myPinMode(resetButtonPin, INPUT);
+  myPinMode(offLEDPin, OUTPUT);
+  myPinMode(idleLEDPin, OUTPUT);
+  myPinMode(activeLEDPin, OUTPUT);
+  myPinMode(errorLEDPin, OUTPUT);
+  myPinMode(buzzerPin, OUTPUT);
+  myPinMode(christmasPin, OUTPUT);
   myDigitalWrite(christmasPin, LOW);
   noTone(buzzerPin);
   // setup the UART
   U0init(9600);
   // setup the ADC
   adc_init();
+  // setup Timer 5 and TWI (RTC)
+  timer5_init();
+  twi_init();
 }
 
 void loop() {
@@ -72,6 +76,8 @@ void loop() {
     stateLEDChange();
     lcdWriteStatus("Active");
   }
+
+  checkLog();
 
   // If in Active state: flash lights and play the song to completion without interruption from sensor drops
   if (currentState == Active) {
@@ -92,26 +98,12 @@ void loop() {
 
   lcdWriteStatus(currentState == Idle ? "Idle" : currentState == Active ? "Active" : currentState == Off ? "Off" : "Error");
   lcdWriteSensorValue(sensorValue);
+  checkLog();
 }
 
-// Function to read the water sensor value and display it on the Serial monitor
+// Function to read the water sensor value
 int readSensor() {
-  // read the water sensor value by calling adc_read()
-  sensorValue = adc_read(0); 
-
-  // check the threshold to display the message accordingly
-  if (sensorValue < threshold) {
-    // if the value is less than the threshold display the value on the Serial monitor
-    U0printString("Value: ");
-    U0printInt(sensorValue);
-    U0printString("\n");
-  } else {
-    // if the value is over the threshold display "Water Level: High" message
-    U0printString("Water Level: High\n");
-  }
-  
-  // Add a small delay so we don't spam the serial monitor too fast
-  for(volatile long i = 0; i < 50000; i++); 
+  sensorValue = adc_read(0);
   return sensorValue;
 }
 // Function to handle button state changes
@@ -261,6 +253,28 @@ void U0printInt(unsigned int val) {
   U0printString(&buffer[i + 1]);
 }
 
+void myPinMode(int pin, int mode) {
+  volatile uint8_t *ddr = 0, *port = 0;
+  uint8_t mask = 0;
+  switch (pin) {
+    case 2:  ddr = &DDRE; port = &PORTE; mask = (1 << 4); break;
+    case 3:  ddr = &DDRE; port = &PORTE; mask = (1 << 5); break;
+    case 4:  ddr = &DDRG; port = &PORTG; mask = (1 << 5); break;
+    case 5:  ddr = &DDRE; port = &PORTE; mask = (1 << 3); break;
+    case 6:  ddr = &DDRH; port = &PORTH; mask = (1 << 3); break;
+    case 7:  ddr = &DDRH; port = &PORTH; mask = (1 << 4); break;
+    case 8:  ddr = &DDRH; port = &PORTH; mask = (1 << 5); break;
+    case 9:  ddr = &DDRH; port = &PORTH; mask = (1 << 6); break;
+    case 10: ddr = &DDRB; port = &PORTB; mask = (1 << 4); break;
+    case 11: ddr = &DDRB; port = &PORTB; mask = (1 << 5); break;
+    case 12: ddr = &DDRB; port = &PORTB; mask = (1 << 6); break;
+    case 13: ddr = &DDRB; port = &PORTB; mask = (1 << 7); break;
+    default: return;
+  }
+  if (mode == OUTPUT) { *ddr |= mask; }
+  else { *ddr &= ~mask; if (mode == INPUT_PULLUP) *port |= mask; else *port &= ~mask; }
+}
+
 int myDigitalRead(int pin) {
   switch (pin) {
     case 2:  return (PINE & (1 << 4)) ? HIGH : LOW;
@@ -369,15 +383,111 @@ void playBuzzerAndFlashLights() {
     // Synchronize: Flash lights ON while note is playing
     myDigitalWrite(christmasPin, HIGH);
     tone(buzzerPin, melody[i], noteDuration);
-    delay(noteDuration);
+    myDelayMs(noteDuration);
 
     // Flash lights OFF between notes
     myDigitalWrite(christmasPin, LOW);
     noTone(buzzerPin);
-    delay(noteDuration * 0.30);
+    myDelayMs(noteDuration * 3 / 10);
   }
 
   // Ensure lights and buzzer are turned off after the song finishes
   myDigitalWrite(christmasPin, LOW);
   noTone(buzzerPin);
+}
+
+ISR(TIMER5_COMPA_vect) { timer5Ms++; }
+
+void timer5_init() {
+  TCCR5A = 0;
+  TCCR5B = (1 << WGM52) | (1 << CS51) | (1 << CS50); // CTC, prescaler 64
+  OCR5A = 249;                                       // 1 ms @ 16 MHz
+  TIMSK5 = (1 << OCIE5A);
+}
+
+unsigned long myMillis() {
+  uint8_t s = SREG; cli();
+  unsigned long m = timer5Ms;
+  SREG = s;
+  return m;
+}
+
+void myDelayMs(unsigned long ms) {
+  unsigned long start = myMillis();
+  while ((unsigned long)(myMillis() - start) < ms) {
+    checkLog();
+  }
+}
+
+void twi_init() {
+  TWSR = 0;
+  TWBR = 72; // 100 kHz @ 16 MHz
+  TWCR = (1 << TWEN);
+}
+
+bool twi_wait() {
+  unsigned int t = 10000;
+  while (!(TWCR & (1 << TWINT))) if (--t == 0) return false;
+  return true;
+}
+
+bool rtc_read(uint8_t out[7]) {
+  TWCR = (1 << TWINT) | (1 << TWSTA) | (1 << TWEN);
+  if (!twi_wait()) goto fail;
+  TWDR = (0x68 << 1); // SLA+W
+  TWCR = (1 << TWINT) | (1 << TWEN);
+  if (!twi_wait() || (TWSR & 0xF8) != 0x18) goto fail;
+  TWDR = 0x00;        // seconds register
+  TWCR = (1 << TWINT) | (1 << TWEN);
+  if (!twi_wait() || (TWSR & 0xF8) != 0x28) goto fail;
+  TWCR = (1 << TWINT) | (1 << TWSTA) | (1 << TWEN); // repeated START
+  if (!twi_wait()) goto fail;
+  TWDR = (0x68 << 1) | 1; // SLA+R
+  TWCR = (1 << TWINT) | (1 << TWEN);
+  if (!twi_wait() || (TWSR & 0xF8) != 0x40) goto fail;
+  for (uint8_t i = 0; i < 7; i++) {
+    TWCR = (1 << TWINT) | (1 << TWEN) | (i < 6 ? (1 << TWEA) : 0);
+    if (!twi_wait()) goto fail;
+    out[i] = TWDR;
+  }
+  TWCR = (1 << TWINT) | (1 << TWSTO) | (1 << TWEN);
+  return true;
+fail:
+  TWCR = (1 << TWINT) | (1 << TWSTO) | (1 << TWEN);
+  return false;
+}
+
+void U0printBCD(uint8_t bcd) {
+  U0putchar(((bcd >> 4) & 0x0F) + '0');
+  U0putchar((bcd & 0x0F) + '0');
+}
+
+void logData() {
+  uint8_t t[7];
+  if (rtc_read(t)) {
+    U0printString("20"); U0printBCD(t[6]); U0putchar('-');
+    U0printBCD(t[5] & 0x1F); U0putchar('-'); U0printBCD(t[4] & 0x3F); U0putchar(' ');
+    U0printBCD(t[2] & 0x3F); U0putchar(':'); U0printBCD(t[1] & 0x7F); U0putchar(':'); U0printBCD(t[0] & 0x7F);
+  } else {
+    U0printString("RTC_ERR");
+  }
+  U0printString(" | State: ");
+  U0printString(currentState == Idle ? "Idle" : currentState == Active ? "Active" : currentState == Off ? "Off" : "Error");
+  U0printString(" | Sensor: ");
+  U0printInt(sensorValue);
+  U0printString("\n");
+}
+
+void checkLog() {
+  unsigned long now = myMillis();
+  bool transitioned = (currentState != prevState);
+  bool intervalDue = ((unsigned long)(now - lastLogTime) >= 1000);
+  if (transitioned || intervalDue) {
+    prevState = currentState;
+    if (intervalDue) {
+      lastLogTime = now;
+      sensorValue = adc_read(0);
+    }
+    logData();
+  }
 }
